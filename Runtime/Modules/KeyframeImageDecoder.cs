@@ -10,7 +10,8 @@ namespace Genesis.RoomScan
     /// Keyframe JPEG → RGBA32 pixels off the main thread.
     ///
     /// <para><see cref="ImageConversion.LoadImage"/> decodes on the calling
-    /// thread: 15-30 ms for a 1280×960 JPEG on Quest, once per keyframe per
+    /// thread: 15-30 ms for a 1280×960 JPEG on Quest, about 2.4 times that
+    /// for 1728×1728 (it follows the pixel count), once per keyframe per
     /// bake pass, which is a dropped frame each time. On Android the decode
     /// runs on a worker through <c>BitmapFactory</c> (JNI, thread attached
     /// for the call) into a direct <c>ByteBuffer</c> over a
@@ -67,7 +68,7 @@ namespace Genesis.RoomScan
         internal static Task<Decoded> ReadAndDecodeAsync(string path)
         {
             // One worker hop for both: the read is a few ms of I/O and the
-            // decode 15-30 ms of CPU, neither belongs anywhere near the frame.
+            // decode tens of ms of CPU, neither belongs anywhere near the frame.
             return Task.Run(() =>
             {
                 var sw = System.Diagnostics.Stopwatch.StartNew();

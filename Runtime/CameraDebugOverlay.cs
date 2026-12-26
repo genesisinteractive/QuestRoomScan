@@ -110,7 +110,14 @@ namespace Genesis.RoomScan
             if (ready && tex != null)
             {
                 _frameCount++;
-                if (_preview != null) _preview.texture = tex;
+                if (_preview != null)
+                {
+                    _preview.texture = tex;
+                    // The picture's own shape inside the preview box: it can be 4:3 or square.
+                    Rect box = _preview.rectTransform.rect;
+                    float fit = tex.width / (float)tex.height * box.height / Mathf.Max(1f, box.width);
+                    _preview.rectTransform.localScale = new Vector3(Mathf.Min(1f, fit), Mathf.Min(1f, 1f / fit), 1f);
+                }
             }
 
             if (_statusText != null)

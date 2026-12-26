@@ -33,9 +33,29 @@ namespace Genesis.RoomScan
         /// <summary>The Horizon OS permission required by PCA on Quest 3+.</summary>
         public const string CameraPermissionId = AndroidRuntimePermission.Camera;
 
+        /// <summary>
+        /// The default picture size, 1280×960: the sensor's full width cropped to 4:3 and scaled to 74 %. The
+        /// refined atlas is coarser than these photos, so more pixels would not show on the headset.
+        /// </summary>
+        public static readonly Vector2Int StandardResolution = new(1280, 960);
+
+        /// <summary>
+        /// The whole sensor of a Quest 3 or 3S at its own scale, 1728×1728: 1.35 times the detail of
+        /// <see cref="StandardResolution"/> each way and a third more height. For scans whose photos are used off the
+        /// headset. Offered from Horizon OS v209; on an older system Meta's kit steps down to 1280×1280, the same view
+        /// at the standard scale.
+        /// </summary>
+        public static readonly Vector2Int FullSensorResolution = new(1728, 1728);
+
         [SerializeField] private PassthroughCameraAccess.CameraPositionType cameraPosition =
             PassthroughCameraAccess.CameraPositionType.Left;
-        [SerializeField] private Vector2Int requestedResolution = new(1280, 960);
+        [SerializeField, Tooltip("Picture size asked of the camera, for the live colour and every keyframe photo. " +
+            "1280×960 is enough for everything that runs on the headset. 1728×1728 is the whole sensor, for photos " +
+            "that will be used off it (offline reconstruction, photogrammetry, splat training): 2.4 times the pixels, " +
+            "so about 12 MB instead of 5 MB in memory per capture, 2.4 times the JPEG time (on a worker) and twice " +
+            "the keyframe folder. A size the headset does not offer is replaced by the next smaller one, the same " +
+            "shape first.")]
+        private Vector2Int requestedResolution = StandardResolution;
         [SerializeField] private int maxFramerate = 30;
 
         private PassthroughCameraAccess _pca;
@@ -45,6 +65,18 @@ namespace Genesis.RoomScan
             AdoptOrFindPca();
             if (_pca != null)
                 _pca.enabled = false;
+        }
+
+        /// <summary>
+        /// Picture size asked of the camera, for the live colour and every keyframe photo. Default
+        /// <see cref="StandardResolution"/>; see <see cref="FullSensorResolution"/>. Applied by the next
+        /// <see cref="StartCapture"/>, so set it before a scan starts. A size the headset does not offer is replaced by
+        /// the next smaller one, the same shape first; <see cref="CurrentResolution"/> is what the camera delivers.
+        /// </summary>
+        public Vector2Int RequestedResolution
+        {
+            get => requestedResolution;
+            set => requestedResolution = Vector2Int.Max(value, Vector2Int.one);
         }
 
         /// <inheritdoc />
@@ -127,24 +159,26 @@ namespace Genesis.RoomScan
             _pca.RequestedResolution = requestedResolution;
             _pca.MaxFramerate = maxFramerate;
             _pca.enabled = true;
-            LogSupportedResolutionsOnce();
+            LogResolutions();
         }
 
 #if UNITY_ANDROID && !UNITY_EDITOR
-        static bool s_loggedResolutions;
+        static Vector2Int s_loggedFor;
 #endif
 
-        /// <summary>The resolutions this headset's camera offers, once per run: which image sizes a scan could ask
-        /// for (the texture bake's detail and each keyframe's field of view follow from it).</summary>
-        void LogSupportedResolutionsOnce()
+        /// <summary>The resolutions this headset's camera offers and the one in use, once per run and requested size:
+        /// which image sizes a scan could ask for (the texture bake's detail and each keyframe's field of view follow
+        /// from it).</summary>
+        void LogResolutions()
         {
 #if UNITY_ANDROID && !UNITY_EDITOR
-            if (s_loggedResolutions) return;
-            s_loggedResolutions = true;
+            if (s_loggedFor == requestedResolution) return;
+            s_loggedFor = requestedResolution;
             try
             {
                 var list = PassthroughCameraAccess.GetSupportedResolutions(cameraPosition);
-                Logger.Info($"PassthroughCameraProvider: requested {requestedResolution.x}x{requestedResolution.y} @ {maxFramerate} fps; " +
+                Logger.Info($"PassthroughCameraProvider: requested {requestedResolution.x}x{requestedResolution.y} @ {maxFramerate} fps, " +
+                            $"using {_pca.CurrentResolution.x}x{_pca.CurrentResolution.y}; " +
                             $"supported: {(list == null ? "none" : string.Join(", ", Array.ConvertAll(list, r => $"{r.x}x{r.y}")))}");
             }
             catch (Exception e)

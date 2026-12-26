@@ -115,7 +115,7 @@ namespace Genesis.RoomScan
                  "pose (low-res ZNCC image shift → small rotation) before the blend pass. Absorbs " +
                  "exposure-time pose error and residual mesh bias. One extra light GPU pass per keyframe.")]
         [SerializeField] internal bool refineKeyframePoses = true;
-        [Tooltip("Search radius in low-res pixels (image downsampled by 4). 6 ≈ ±1.6° at Quest 3 focal length.")]
+        [Tooltip("Search radius in low-res pixels (the photo downsampled to about 300 pixels a side: by 4 at 1280×960, by 6 at 1728×1728). 6 ≈ ±1.6° at Quest 3 focal length.")]
         [Range(2, 12)]
         [SerializeField] internal int registrationSearchRadius = 6;
         [Tooltip("Minimum normalized cross-correlation at the best shift to accept a correction.")]
@@ -149,7 +149,7 @@ namespace Genesis.RoomScan
         [Range(1f, 8f)]
         [SerializeField] internal float chartBestViewBoost = 3f;
 
-        [Tooltip("The per-keyframe occlusion depth (dense mesh, one atomic per covered photo pixel) is rasterised at photo resolution divided by this. A 5 cm depth tolerance does not need 1280×960; 2 quarters the heaviest raster of the bake. 1 = full resolution.")]
+        [Tooltip("The per-keyframe occlusion depth (dense mesh, one atomic per covered photo pixel) is rasterised at photo resolution divided by this. A 5 cm depth tolerance does not need 1280×960; 2 quarters the heaviest raster of the bake. 1 = full resolution. A photo larger than 1280 pixels a side counts as 1280 here.")]
         [Range(1, 4)]
         [SerializeField] internal int occlusionDepthDivisor = 2;
 
@@ -187,6 +187,23 @@ namespace Genesis.RoomScan
 
         /// <summary>Keyframe reads + decodes kept in flight ahead of the bake.</summary>
         const int DecodePrefetchDepth = 3;
+
+        /// <summary>The longer side of the photo the bake's low-res work was tuned on (1280×960). Registration and the
+        /// occlusion depth keep the size they have there when a photo is larger: they gain nothing from more pixels.</summary>
+        const float TunedPhotoSide = 1280f;
+
+        /// <summary>
+        /// Photo pixels per registration pixel: 4 up to 1280 pixels a side, 6 at 1728. The search radius is counted in
+        /// registration pixels, so at a fixed 4 a larger photo would search a smaller angle (±1.2° instead of ±1.6° at
+        /// 1728×1728) and reject keyframes that a 1280×960 scan aligns.
+        /// </summary>
+        internal static int RegistrationScale(int imgW, int imgH)
+            => Mathf.Max(4, Mathf.CeilToInt(4f * Mathf.Max(imgW, imgH) / TunedPhotoSide));
+
+        /// <summary>Occlusion depth size over photo size: 1 / <paramref name="divisor"/>, with a photo larger than 1280
+        /// pixels a side counted as 1280.</summary>
+        internal static float OcclusionScale(int imgW, int imgH, int divisor)
+            => Mathf.Min(1f, TunedPhotoSide / Mathf.Max(1, Mathf.Max(imgW, imgH))) / Mathf.Max(1, divisor);
 
         // Working-distance band (metres). Peak 0.8–2 m; strong penalty below
         // 0.45 m (macro / AE / perspective); mild falloff past 3.5 m.
@@ -1015,7 +1032,7 @@ namespace Genesis.RoomScan
                 {
                     atlasSnapshot = new ComputeBuffer(texelCount, 4);
                     await CopyUintBuffer(compute, kCopyU, atlasBuf, atlasSnapshot, texelCount);
-                    reg = new RegistrationScratch(4, registrationSearchRadius);
+                    reg = new RegistrationScratch(registrationSearchRadius);
                     compute.SetBuffer(kRender, "_OutPos", outPosBuf);
                     compute.SetBuffer(kRender, "_OutIdx", outIdxBuf);
                     compute.SetBuffer(kRender, "_RawUV", rawUVBuf);
@@ -1406,7 +1423,8 @@ namespace Genesis.RoomScan
             // A JPEG decode is ~37 ms on a Quest worker core and a keyframe's
             // GPU work is one frame, so a single decode in flight left the
             // bake waiting on the worker two frames out of three. Keep a few
-            // in flight; each holds one decoded frame (~5 MB) until consumed.
+            // in flight; each holds one decoded frame (5 MB at 1280×960,
+            // 12 MB at 1728×1728) until consumed.
             var pending = new System.Collections.Generic.Queue<(int index, Task<KeyframeImageDecoder.Decoded> task)>();
             int nextToQueue = First(0);
             void FillPrefetch()
@@ -1470,7 +1488,7 @@ namespace Genesis.RoomScan
                     // Occlusion depth at a fraction of the photo (dense mesh,
                     // atomics per covered pixel — the expensive raster), then
                     // the shade at full photo resolution reading it scaled.
-                    float depthScale = 1f / Mathf.Max(1, occlusionDepthDivisor);
+                    float depthScale = OcclusionScale(kf.Width, kf.Height, occlusionDepthDivisor);
                     int depthW = Mathf.Max(1, Mathf.RoundToInt(kf.Width * depthScale));
                     int depthH = Mathf.Max(1, Mathf.RoundToInt(kf.Height * depthScale));
                     int depthPixels = depthW * depthH;
@@ -1679,7 +1697,8 @@ namespace Genesis.RoomScan
         /// </summary>
         sealed class RegistrationScratch : IDisposable
         {
-            public readonly int Scale;
+            /// <summary>Photo pixels per low-res pixel, from the photo's size (<see cref="RegistrationScale"/>).</summary>
+            public int Scale { get; private set; } = 4;
             public readonly int Radius;
             public ComputeBuffer DepthLow, ViewLum, KfLum, MatchOut, GainSums;
             public int LowW, LowH;
@@ -1687,9 +1706,8 @@ namespace Genesis.RoomScan
             public float RefinedWeight, RejectedWeight;
             public float SumShiftPx, MaxShiftPx, MinGain = 1f, MaxGain = 1f;
 
-            public RegistrationScratch(int scale, int radius)
+            public RegistrationScratch(int radius)
             {
-                Scale = Mathf.Max(1, scale);
                 Radius = Mathf.Max(1, radius);
                 int side = 2 * Radius + 1;
                 MatchOut = new ComputeBuffer(side * side, 4);
@@ -1698,6 +1716,7 @@ namespace Genesis.RoomScan
 
             public void EnsureImage(int imgW, int imgH)
             {
+                Scale = RegistrationScale(imgW, imgH);
                 int w = Mathf.Max(1, imgW / Scale), h = Mathf.Max(1, imgH / Scale);
                 if (DepthLow != null && LowW == w && LowH == h) return;
                 LowW = w; LowH = h;
@@ -1732,6 +1751,8 @@ namespace Genesis.RoomScan
             float scale = 1f / s.Scale;
 
             BindKeyframeCamera(compute, kf, scale);
+            compute.SetInt("_ImgW", s.LowW);   // the buffers' size, which a photo side that does not divide rounds down to
+            compute.SetInt("_ImgH", s.LowH);
             compute.SetInt("_LowScale", s.Scale);
             compute.SetInt("_SearchR", s.Radius);
             BindBodyCapsules(compute, kf);

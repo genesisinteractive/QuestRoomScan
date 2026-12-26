@@ -69,6 +69,12 @@ namespace Genesis.RoomScan
         private Quaternion _prevRot;
         private double _prevRotTime;
 
+        // Readback copies kept for the next capture while a scan runs. One is 5 MB at 1280×960 and 12 MB at
+        // 1728×1728; at two or three captures a second a new one each time is 10 to 30 MB of garbage a second.
+        private const int MaxPixelBuffers = 2;
+        private readonly Stack<byte[]> _pixelBuffers = new();
+        private bool _keepPixelBuffers;
+
         /// <summary>Keyframes saved over a covered pose because they were steadier than every one there.</summary>
         public int SharpRetakes => _sharpRetakes;
 
@@ -86,7 +92,10 @@ namespace Genesis.RoomScan
 
             _scanner = GetComponent<RoomScanner>();
             if (_scanner != null)
+            {
                 _scanner.ColorFrameProvided += OnColorFrame;
+                _scanner.ScanStopped += DropPixelBuffers;
+            }
         }
 
         /// <summary>
@@ -119,7 +128,10 @@ namespace Genesis.RoomScan
         private void OnDestroy()
         {
             if (_scanner != null)
+            {
                 _scanner.ColorFrameProvided -= OnColorFrame;
+                _scanner.ScanStopped -= DropPixelBuffers;
+            }
         }
 
         /// <summary>
@@ -350,9 +362,10 @@ namespace Genesis.RoomScan
                 // Copy the readback out (the NativeArray dies with this
                 // callback) and encode on a worker: EncodeArrayToJPG is
                 // thread-safe, and a 1280×960 encode on the main thread was
-                // a 30-40 ms hitch in the scan loop per keyframe.
+                // a 30-40 ms hitch in the scan loop per keyframe. The time
+                // follows the pixel count: 1728×1728 has 2.4 times as many.
                 var data = req.GetData<byte>();
-                byte[] pixels = new byte[data.Length];
+                byte[] pixels = RentPixels(data.Length);
                 double copyMs = 0;
                 if (profileCapture)
                 {
@@ -369,14 +382,52 @@ namespace Genesis.RoomScan
                 int w = req.width, h = req.height;
                 int quality = jpegQuality;
 
-                SaveKeyframeData(() => ImageConversion.EncodeArrayToJPG(
-                        pixels, UnityEngine.Experimental.Rendering.GraphicsFormat.R8G8B8A8_SRGB,
-                        (uint)w, (uint)h, 0, quality),
+                SaveKeyframeData(() =>
+                    {
+                        byte[] jpg = ImageConversion.EncodeArrayToJPG(
+                            pixels, UnityEngine.Experimental.Rendering.GraphicsFormat.R8G8B8A8_SRGB,
+                            (uint)w, (uint)h, 0, quality);
+                        ReturnPixels(pixels);
+                        return jpg;
+                    },
                     id, timestamp, pos, rot, focalLen, principalPt, sensorRes, currentRes, caps, sceneZ, angVel);
             }
             catch (Exception e)
             {
                 Logger.Error($"KeyframeCollector: encode error frame {id}: {e.Message}");
+            }
+        }
+
+        /// <summary>Main thread. A buffer of this length: one a finished encode gave back, or a new one.</summary>
+        private byte[] RentPixels(int length)
+        {
+            lock (_pixelBuffers)
+            {
+                // A readback can land after the scan stopped: use the buffer, but do not keep it.
+                _keepPixelBuffers = _scanner != null && _scanner.IsScanning;
+                while (_pixelBuffers.Count > 0)
+                {
+                    byte[] buffer = _pixelBuffers.Pop();
+                    if (buffer.Length == length) return buffer;   // else the picture size has changed
+                }
+            }
+            return new byte[length];
+        }
+
+        /// <summary>Any thread. The encode has read this buffer and nothing uses it any more.</summary>
+        private void ReturnPixels(byte[] buffer)
+        {
+            lock (_pixelBuffers)
+                if (_keepPixelBuffers && _pixelBuffers.Count < MaxPixelBuffers)
+                    _pixelBuffers.Push(buffer);
+        }
+
+        private void DropPixelBuffers()
+        {
+            lock (_pixelBuffers)
+            {
+                _keepPixelBuffers = false;
+                _pixelBuffers.Clear();
             }
         }
 
@@ -449,7 +500,7 @@ namespace Genesis.RoomScan
                     if (profileCapture) RecordWorker(encodeMs, writeMs);
 
                     if (id < 5 || id % 50 == 0)
-                        Logger.Info($"KeyframeCollector: saved frame {id} ({jpgBytes.Length / 1024}KB)");
+                        Logger.Info($"KeyframeCollector: saved frame {id} ({jpgBytes.Length / 1024}KB, {(int)currentRes.x}x{(int)currentRes.y})");
                 }
                 catch (Exception e)
                 {

@@ -96,6 +96,27 @@ namespace Genesis.RoomScan
         }
 
         /// <summary>
+        /// Picture size asked of the passthrough camera, so the size of every keyframe photo. Default
+        /// <see cref="PassthroughCameraProvider.StandardResolution"/> (1280×960), enough for everything that runs on
+        /// the headset. Set <see cref="PassthroughCameraProvider.FullSensorResolution"/> (1728×1728) before
+        /// <see cref="StartScanAsync"/> for a scan whose photos will be used off it: about twice the keyframe folder
+        /// and 2.4 times the memory and JPEG time per photo. Forwards to
+        /// <see cref="PassthroughCameraProvider.RequestedResolution"/>; zero without that component (a custom camera
+        /// provider sets its own size).
+        /// </summary>
+        public Vector2Int PhotoResolution
+        {
+            get => TryGetComponent(out PassthroughCameraProvider cam) ? cam.RequestedResolution : Vector2Int.zero;
+            set
+            {
+                if (TryGetComponent(out PassthroughCameraProvider cam))
+                    cam.RequestedResolution = value;
+                else
+                    Logger.Error("RoomScanSession: no PassthroughCameraProvider beside it — PhotoResolution not set");
+            }
+        }
+
+        /// <summary>
         /// Tint the live scan mesh red where the surface is open — the same
         /// boundary the closure metric counts, so the player can see what is
         /// holding <c>ScanProgress.OverallProgress</c> down. Off by default.
