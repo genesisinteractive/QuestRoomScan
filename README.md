@@ -323,7 +323,7 @@ or set **Requested Resolution** on `PassthroughCameraProvider` in the inspector.
 | Memory while it is encoded | 5 MB | 12 MB |
 | JPEG encode, on a worker thread | 33 ms | about 80 ms |
 
-The left column is measured on a Quest 3; JPEG size and time on the right are scaled from it. A scan takes two or three photos a second. On-device texture refinement works with either size.
+The left column is measured on a Quest 3; JPEG size and time on the right are scaled from it. A scan takes two or three photos a second. On-device texture refinement is written for either size, but has only been run on a headset at 1280×960 so far.
 
 1728×1728 is offered on Quest 3 and 3S from Horizon OS v209; on an older system Meta's SDK steps down to 1280×1280, the same view at the scale of the default. The Gaussian Splat upload zips the photos in memory, so it grows with them.
 
