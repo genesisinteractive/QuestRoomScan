@@ -6,6 +6,45 @@ All notable changes to this package are documented here. The format follows
 
 ## [Unreleased]
 
+Scans can be taken for reconstruction on a computer: photos of the camera's whole
+sensor, the exposure of each photo, and every room of the home in each scan's
+frame. With the default settings a scan is taken as before and its package gains
+one small file.
+
+### Added
+
+- `RoomScanSession.PhotoResolution` and `PassthroughCameraProvider.RequestedResolution`:
+  the size of the camera picture, and so of every keyframe photo, can be set from
+  code. `PassthroughCameraProvider.FullSensorResolution` (1728×1728, on Quest 3 and
+  3S from Horizon OS v209) is the whole sensor: 1.35 times the detail each way and
+  a third more height, for about twice the keyframe folder and 2.4 times the
+  memory and JPEG time per photo. The default stays 1280×960: the refined atlas is
+  coarser than those photos, so more pixels would not show on the headset.
+- The exposure of each photo in `frames.jsonl` (`"exp"` in seconds, `"iso"`), from
+  the new optional interface `ICameraFrameExposure`. Passthrough Camera Access
+  reports it from MR Utility Kit 209.0.0 on; with an older kit the keys are absent.
+  The kit version this package needs has not changed.
+- `scene_rooms.json` in every saved package: each Space Setup room that was loaded,
+  not only the scanned one, with its Scene API UUID, floor-anchor pose, floor
+  outline and anchors, in the scan's frame. A room that two packages both list puts
+  them in one frame. Nothing in the package reads it back, and older packages load
+  as before.
+- README: "Rebuilding a Scan Offline", with every key of `frames.jsonl` and how to
+  align packages.
+
+### Changed
+
+- Texture refinement keeps its registration angle and its occlusion cost for photos
+  larger than 1280 pixels a side: registration runs on the photo ÷ 6 at 1728×1728
+  instead of a fixed ÷ 4, and the occlusion depth stays the size it has at 1280.
+  Nothing changes for photos up to 1280.
+- `KeyframeCollector` reuses its readback buffers while a scan runs instead of
+  allocating one for each photo (5 MB at 1280×960).
+- The camera's log line shows the resolution in use beside the one requested, and
+  the `saved frame` line the photo's size.
+- The camera debug overlay shows the picture in its own shape instead of
+  stretching it to 4:3.
+
 ## [1.5.0] - 2026-11-19
 
 Scan textures stay aligned after a tracking reset (Space Setup in the same

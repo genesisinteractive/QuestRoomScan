@@ -296,6 +296,8 @@ Temporal blending on the GPU provides implicit convergence-based stability (see 
   pkg_20260228_143022/
     scan.bin                       # TSDF + color volumes (RMSH v1 binary)
     anchor.json                    # OVRSpatialAnchor UUID + per-artifact matrices
+    scene_objects.json             # Scene API anchors of the room + AI detections
+    scene_rooms.json               # Every loaded Scene API room in this scan's frame (offline use)
     triplanar/                     # 6 raw files (3 color + 3 depth)
     keyframes/                     # Motion-gated keyframes (images/*.jpg + frames.jsonl)
     splat.ply                      # Auto-saved when GS training completes
@@ -333,6 +335,35 @@ All matrices are from localizing the **same** OVRSpatialAnchor (same UUID) in di
 
 This allows artifacts created in different sessions (scan in session 1, splat in session 2, refine in session 3) to be correctly relocated when loaded in session 4.
 
+### scene_rooms.json — Every Captured Room in the Scan's Frame
+Written at save, beside `anchor.json`, when the Scene API has rooms loaded. Nothing in the package reads it.
+```jsonc
+{
+  "version": 1,
+  "rooms": [
+    {
+      "roomUuid": "…",            // Scene API room; sceneRoomUuid in anchor.json names the scanned one
+      "floorAnchorUuid": "…",     // empty, and the pose unset, when the room has no floor anchor
+      "position": { "x": 0, "y": 0, "z": 0 },          // pose of the floor anchor
+      "rotation": { "x": 0, "y": 0, "z": 0, "w": 1 },
+      "floorOutline": [ { "x": 0, "y": 0, "z": 0 } ],  // corners, in order
+      "anchors": [
+        {
+          "anchorUuid": "…",
+          "mrukLabel": "WALL_FACE",
+          "position": { … }, "rotation": { … },
+          "outline": [ … ],                            // corners of its plane, empty without one
+          "boxCenter": { … }, "boxSize": { … }         // its volume, size along its own axes; zero without one
+        }
+      ]
+    }
+  ]
+}
+```
+- **Frame**: Unity world space of the scanning session, read in the frame `baseMatrixAtSave` is read: the frame of `scan.bin` and `frames.jsonl`. MRUK keeps every room where it was at load and moves the tracking space instead (world lock), so a room's pose here is the one its scan was made against.
+- **Reference pose**: the floor anchor's. MRUK leaves a room's own `GameObject` at the origin unless the room itself has a pose, and its `GetRoomOutline()` keeps the first outline it computed for as long as that object does not move, so poses and corners are read from the anchors.
+- **Two packages in one frame**: with room X in both, `T = P_a(X) · P_b(X)⁻¹` takes package b into the frame of package a. The anchors of one room are rigid to each other from session to session, so one shared room is enough.
+
 ### Binary Format (`RMSH` v1, unchanged)
 ```
 Header:  magic (RMSH) | version (1) | timestamp (int64)
@@ -349,7 +380,7 @@ Triplanar data saved separately as 6 raw files: `tri_xz.raw`, `tri_xy.raw`, `tri
 2. `AsyncGPUReadback` full TSDF + color volumes (slice-by-slice)
 3. `RoomAnchorManager.CreateAndSaveSpatialAnchorAsync()` at MRUK floor position → persisted `OVRSpatialAnchor`
 4. Write `scan.bin` (same v1 format) with anchor matrix
-5. Write `anchor.json` with UUID + `baseMatrixAtSave`
+5. Write `anchor.json` with UUID + `baseMatrixAtSave`, and `scene_rooms.json`
 6. Save triplanar textures + depth maps
 7. Keyframes are already in-place from scanning (written directly to package during scan)
 8. Update `manifest.json`
@@ -777,6 +808,7 @@ Passthrough **visualization** (`OVRPassthroughLayer`) is unrelated and stays on.
 ### Camera
 | Parameter | Default | Description |
 |-----------|---------|-------------|
+| `requestedResolution` | 1280×960 | Camera picture size, for the live colour and the keyframe photos. 1728×1728 is the whole sensor (README, "Rebuilding a Scan Offline") |
 | `cameraExposure` | 3.0 | Exposure boost for dim Quest 3 passthrough |
 | `warmupIntegrations` | 3 | Frames before volume clear |
 | `pruneIntervalSeconds` | 3.0s | Time between prune passes |
@@ -828,14 +860,15 @@ End-to-end pipeline: on-device keyframe + point cloud capture → server-based C
 Runs alongside scanning with no user interaction. Saves posed camera frames directly into the active scan package (`keyframes/`):
 - **Selection**: Motion-gated — translation > 0.15 m **or** rotation > 10° from every saved keyframe, and at least 0.25 s since the last capture. A frame is redundant only if it is close in **position, rotation, and along-view distance band** (`bandGapM` 0.5 m). A standing look and a lean-in of the same wall are both kept. A yaw change greater than `standingYawDeg` (8°) versus every same-band keyframe is also kept, so wall angles densify even when a close-up already sits at a similar heading.
 - **Rejection**: Angular velocity over 120 °/s (app clock, since the last check) is skipped as motion blur. Hands covering more than `maxHandCoverage` used to drop the frame; the JPEG is now kept and the bake masks those pixels per texel.
-- **Per frame**: JPEG (1280x960, quality 95) + one JSON line in `frames.jsonl` with:
+- **Per frame**: JPEG (1280×960 unless `requestedResolution` says otherwise, quality 95) + one JSON line in `frames.jsonl` with:
   - Position (px, py, pz), rotation quaternion (qx, qy, qz, qw)
   - Intrinsics (fx, fy, cx, cy), sensor resolution, current resolution
   - Optional `"z"`: inferred scene distance (m) from along-view relatives, when known
+  - Optional `"exp"` (seconds) and `"iso"`: how the camera exposed the photo, when the provider implements `ICameraFrameExposure` and knows. `PassthroughCameraProvider` reads them from `PassthroughCameraAccess.GetFrameMetadata`, which MR Utility Kit has from 209.0.0 (`HAS_PCA_FRAME_METADATA`, an assembly version define). They are looked up when the pixels have been read back: the camera reports them a frame or two after the picture
   - Optional `"cap"`: hand / forearm capsules
-- **I/O**: `AsyncGPUReadback` → main-thread copy of the pixels → `EncodeArrayToJPG` + file write on a worker
+- **I/O**: `AsyncGPUReadback` → main-thread copy of the pixels into a reused buffer → `EncodeArrayToJPG` + file write on a worker
 - **Deduplication**: Multiple pose entries per image ID may occur; the server keeps only the last pose per image
-- **Typical output**: 100-300 keyframes, 10-30MB total
+- **Typical output**: 100-300 keyframes, 25-75 MB (0.25 MB a photo; 0.5-0.6 MB at 1728×1728)
 
 ### 14.2 PointCloudExporter (Quest, on-demand)
 Exports GPU mesh vertices as binary PLY to the active package's keyframe directory (`points3d.ply`):
@@ -920,7 +953,7 @@ Unity uses left-handed Y-up; COLMAP uses right-handed Y-down. The full round-tri
 **Quest → Server (export)**:
 - **Positions**: Negate Y component
 - **Rotations**: Apply `flip @ R_unity @ flip` where `flip = diag(1, -1, 1)` (determinant = -1, changes handedness)
-- **Intrinsics**: the keyframe stores the sensor's (fx, fy, cx, cy) and resolution plus the image size. The image is the largest centred sensor region with the image's aspect, scaled to the image (Passthrough Camera Access's `CalcSensorCropRegion`): scale m = max(w / sw, h / sh), crop origin o = (sensor − image / m) / 2, image intrinsics (f·m, (c − o)·m) — `TextureRefinement.ImageIntrinsics`, the same model `VolumeIntegration.compute` uses for live colour. A plain centre crop at sensor scale is the special case m = 1; with a 1728² sensor and a 1280×960 image (m = 0.74) it put every photo 35 % too large on the mesh
+- **Intrinsics**: the keyframe stores the sensor's (fx, fy, cx, cy) and resolution plus the image size; `cy` counts from the top edge. The image is the largest centred sensor region with the image's aspect, scaled to the image (Passthrough Camera Access's `CalcSensorCropRegion`): scale m = max(w / sw, h / sh), crop origin o = (sensor − image / m) / 2, image intrinsics (f·m, (c − o)·m) — `TextureRefinement.ImageIntrinsics`, the same model `VolumeIntegration.compute` uses for live colour. A plain centre crop at sensor scale is the special case m = 1; with a 1728² sensor and a 1280×960 image (m = 0.74) it put every photo 35 % too large on the mesh
 
 **Server → Quest (denormalized PLY)**:
 - PLY is in COLMAP world coordinates (Y-down)
@@ -941,8 +974,8 @@ Two placements, `TextureRefinement.simplifyBeforeUnwrap`. Target ratio is `postB
 
 Each keyframe is aligned to the pass-1 atlas before it is blended:
 
-1. `BuildDepth` at 1/4 resolution from the dense mesh, then `RenderAtlasView` rasterises the output mesh into the keyframe's image plane, sampling the pass-1 atlas — the room as the mesh *thinks* this photo should look.
-2. `KfLumDownsample` averages the photo to the same 1/4 grid.
+1. `BuildDepth` at low resolution from the dense mesh, then `RenderAtlasView` rasterises the output mesh into the keyframe's image plane, sampling the pass-1 atlas — the room as the mesh *thinks* this photo should look. The low resolution is the photo ÷ 4 up to 1280 pixels a side and ÷ 6 at 1728 (`TextureRefinement.RegistrationScale`): the search radius below is counted in these pixels, so a fixed ÷ 4 would search a smaller angle in a larger photo.
+2. `KfLumDownsample` averages the photo to the same grid.
 3. `MatchShift` — one 256-thread group per candidate shift, striding the low-res image with a groupshared reduction — computes zero-mean normalized cross-correlation for every integer shift in ±R (R = 6 low-res px ≈ ±1.6° at Quest 3 focal length).
 4. C# reads the (2R+1)² scores, fits a parabola for sub-pixel peak, rejects peaks below `registrationMinNcc` or on the search border, and turns the shift into a yaw/pitch correction of the keyframe rotation (`ApplyImageShift`: `R' = R · ΔR⁻¹`, ΔR = Rx(−dy/fy) · Ry(dx/fx)).
 
@@ -996,7 +1029,7 @@ All xatlas options are exposed through a flat C API (`xatlas_generate_opts`) and
 
 1. **ClearDepth** (`[numthreads(256,1,1)]`): far sentinel in the occlusion depth buffer.
 
-2. **BuildDepth** (`[numthreads(64,1,1)]`): per original-mesh triangle, rasterise in photo space, `InterlockedMin(asuint(z))`. Uses the dense mesh so occlusion stays accurate after a pre-unwrap simplify. Resolution is photo ÷ `occlusionDepthDivisor` (default 2); shade maps photo position through `_DepthScale`. A 5 cm depth tolerance does not need 1280×960.
+2. **BuildDepth** (`[numthreads(64,1,1)]`): per original-mesh triangle, rasterise in photo space, `InterlockedMin(asuint(z))`. Uses the dense mesh so occlusion stays accurate after a pre-unwrap simplify. Resolution is photo ÷ `occlusionDepthDivisor` (default 2), a photo larger than 1280 pixels a side counting as 1280 (`TextureRefinement.OcclusionScale`); shade maps photo position through `_DepthScale`. A 5 cm depth tolerance does not need 1280×960.
 
 3. **BakeAtlas** / **BlendAccum** (`[numthreads(64,1,1)]`): **one thread per atlas texel**. Look up the triangle, recompute barycentrics from the texel centre, interpolate position and vertex normal (face-normal sign kept), project via intrinsics (fx, fy, cx, cy with crop offset):
    - **Bounds check**: discard if outside the image

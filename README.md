@@ -31,6 +31,7 @@ Real-time 3D room reconstruction on Meta Quest 3. Produces a textured mesh from 
   - [Atlas Enhancement (HQ Refine)](#atlas-enhancement-hq-refine)
   - [Mesh Enhancement](#mesh-enhancement)
   - [Saving and Loading](#saving-and-loading)
+  - [Rebuilding a Scan Offline](#rebuilding-a-scan-offline)
   - [Architecture](#architecture)
 - [Gaussian Splat Pipeline](#gaussian-splat-pipeline)
 - [VR Debug Menu](#vr-debug-menu)
@@ -60,6 +61,7 @@ This is the case the package was built for. Quest's built-in room mesh gives you
 - **GPU Surface Nets Meshing** — Fully GPU-driven mesh extraction via compute shaders with zero CPU readback, rendered via a single `Graphics.RenderPrimitivesIndirect` draw call
 - **Two-Layer Real-Time Texturing** — Triplanar world-space cache (~8mm/texel persistent surface color from passthrough RGB) with vertex color fallback (~5cm). Triplanar can be disabled via inspector toggle to save ~192MB GPU memory when not needed (e.g., if only post-scan refined textures matter). Keyframes captured as motion-gated JPEGs to disk for texture refinement and Gaussian Splat training.
 - **Package-Based Persistence** — Multi-scan persistence system where each scan is a self-contained package (`pkg_YYYYMMDD_HHMMSS/`) with its own TSDF, triplanar textures, keyframes, splat, and refined textures. Scan browser in the debug menu lists all saved packages. Artifacts (splat, refined, HQ) auto-save to the active package on creation.
+- **Data for Offline Reconstruction** — Photos at the headset camera's full sensor size when asked for (1728×1728 instead of 1280×960), the exposure of each photo where Meta's SDK reports it, and every room of the home's Space Setup in the scan's own frame (`scene_rooms.json`), so scans of several rooms go into one frame on a computer. See [Rebuilding a Scan Offline](#rebuilding-a-scan-offline).
 - **OVRSpatialAnchor Relocation** — `RoomAnchorManager` creates a persisted `OVRSpatialAnchor` per scan package for reliable cross-session relocation. The package also stores the Scene API UUID of the MRUK room that contained that anchor (`sceneRoomUuid` in `anchor.json` / the manifest) so hosts can test the headset against **that** room, not any captured space. Per-artifact creation matrices in `anchor.json` track when each artifact was created relative to the spatial anchor, enabling accurate relocation even for artifacts created across different sessions. Falls back to MRUK floor anchor if spatial anchor localization fails.
 - **Temporal Stabilization** — Adaptive per-vertex temporal blending on GPU prevents mesh jitter while allowing fast convergence. Optional live-mesh **birth fade** and **hold-and-morph** are presentation-only (forward shader). Texture refinement / PLY call `ExtractForAuthoring` and project onto extractor `pos`, never the in-flight lerp.
 - **Exclusion Zones** — Capsule rejection around the operator (torso 0.35 m + hand/forearm) so the body is not reconstructed; freeze skips those voxels. Optional Meta depth hand-removal. Up to 64 capsules.
@@ -273,6 +275,8 @@ RoomScans/
   pkg_20260228_143022/
     scan.bin              # TSDF + color volumes (v1 binary)
     anchor.json           # Spatial-anchor UUID + scene-room UUID + per-artifact matrices
+    scene_objects.json    # Scene API anchors of the room + AI detections
+    scene_rooms.json      # Every room of Space Setup, in this scan's frame (for offline use)
     triplanar/            # Color + depth textures (saved when triplanar is enabled)
     keyframes/            # Motion-gated keyframes (images/ + frames.jsonl)
     splat.ply             # Auto-saved when GS training completes
@@ -291,6 +295,88 @@ RoomScans/
 - **Clear All Data**: Stops scanning, clears volumes/mesh/keyframes from memory, cleans up any temporary package, clears the active package reference.
 
 **Data flow**: When scanning starts, a temporary package (`_tmp`) is created. All keyframes and artifacts write directly into it. On save, `_tmp` is atomically promoted to a permanent package — no file copying needed. If the app crashes, `_tmp` is cleaned up on next startup.
+
+### Rebuilding a Scan Offline
+
+A saved package also holds what a reconstruction on a computer starts from: posed photos, the fused volume, the mesh, and where the rooms of the home are. Copy it over USB:
+
+```bash
+adb pull /sdcard/Android/data/<your.app.id>/files/RoomScans/pkg_20260228_143022
+```
+
+#### Full-size photos
+
+The default 1280×960 is enough for what is shown on the headset: the refined atlas is coarser than these photos. For a scan whose photos will be used elsewhere, ask for the whole sensor before it starts:
+
+```csharp
+RoomScanSession.Instance.PhotoResolution = PassthroughCameraProvider.FullSensorResolution; // 1728×1728
+await RoomScanSession.Instance.StartScanAsync();
+```
+
+or set **Requested Resolution** on `PassthroughCameraProvider` in the inspector.
+
+| Per photo | 1280×960 (default) | 1728×1728 |
+|---|---|---|
+| Size of a pixel 2 m away | 2.3 mm | 1.7 mm |
+| Vertical field of view | 58° | 73° |
+| JPEG on disk | 0.25 MB | 0.5–0.6 MB |
+| Memory while it is encoded | 5 MB | 12 MB |
+| JPEG encode, on a worker thread | 33 ms | about 80 ms |
+
+The left column is measured on a Quest 3; JPEG size and time on the right are scaled from it. A scan takes two or three photos a second. On-device texture refinement works with either size.
+
+1728×1728 is offered on Quest 3 and 3S from Horizon OS v209; on an older system Meta's SDK steps down to 1280×1280, the same view at the scale of the default. The Gaussian Splat upload zips the photos in memory, so it grows with them.
+
+#### `keyframes/frames.jsonl`
+
+One JSON object per photo:
+
+| Key | Meaning |
+|---|---|
+| `id` | The photo is `images/<id>.jpg`, six digits |
+| `ts` | Capture time, seconds since the app started |
+| `px` `py` `pz`, `qx` `qy` `qz` `qw` | Camera pose in the scan's frame. Unity axes: left-handed, y up, metres, the camera looks along +z |
+| `fx` `fy` `cx` `cy`, `sw` `sh` | Intrinsics and size of the sensor, in sensor pixels; `cx` counts from the left edge, `cy` from the top |
+| `w` `h` | Size of the photo |
+| `exp`, `iso` | Exposure time in seconds and sensor sensitivity. Only with Meta's MR Utility Kit 209.0.0 or later; older versions do not report them |
+| `av` | Head turn speed, degrees per second. At 25 and a 10 ms exposure, a 1280×960 photo smears by about 4 pixels |
+| `z` | Rough distance of the scene, metres |
+| `cap` | The operator's hands and forearms as capsules, `x y z x y z radius`, separated by `;` |
+
+A photo is the largest centred part of the sensor that has its shape, scaled to its size. With `m = max(w / sw, h / sh)`, its own focal lengths are `fx·m` and `fy·m` and its centre is `u₀ = (cx − (sw − w/m)/2)·m`, `v₀ = (cy − (sh − h/m)/2)·m`; at 1728×1728 `m` is 1 and the recorded values are the photo's. A point `(X, Y, Z)` in the camera's axes is at column `u₀ + fx·m·X/Z` and row `v₀ − fy·m·Y/Z`, rows counted down from the top.
+
+#### `scene_rooms.json`: several rooms in one frame
+
+Every scan has its own origin. This file lists every room of Space Setup that was loaded when the scan was saved, not only the scanned one, in that scan's frame: the frame of `frames.jsonl`, `scan.bin` and `baseMatrixAtSave`. For each room it has the Scene API UUID, the pose of its floor anchor, the floor's outline, and every wall, door, window and piece of furniture with its UUID, label, pose and corners. A room that two packages both list puts them in one frame:
+
+```python
+import json
+import numpy as np
+
+def pose(e):
+    x, y, z, w = (e["rotation"][k] for k in "xyzw")
+    m = np.eye(4)
+    m[:3, :3] = [[1 - 2*(y*y + z*z), 2*(x*y - z*w), 2*(x*z + y*w)],
+                 [2*(x*y + z*w), 1 - 2*(x*x + z*z), 2*(y*z - x*w)],
+                 [2*(x*z - y*w), 2*(y*z + x*w), 1 - 2*(x*x + y*y)]]
+    m[:3, 3] = [e["position"][k] for k in "xyz"]
+    return m
+
+def rooms(package):
+    return {r["roomUuid"]: r for r in json.load(open(f"{package}/scene_rooms.json"))["rooms"]}
+
+scanned = json.load(open("pkg_b/anchor.json"))["sceneRoomUuid"]   # the room pkg_b was scanned in
+b_to_a = pose(rooms("pkg_a")[scanned]) @ np.linalg.inv(pose(rooms("pkg_b")[scanned]))
+```
+
+`b_to_a` moves the camera poses, the volume and the room corners of `pkg_b` into the frame of `pkg_a`. Align on the room the package was scanned in, as here: MRUK's world lock held that room in place while it was scanned. (`sceneRoomUuid` needs the `RoomUnderstanding` module; without it pick any shared room.) Mesh files are stored against their own anchor matrix, so multiply their vertices by `baseMatrixAtSave · refinedMatrixAtCreate⁻¹` first (both in `anchor.json`, row by row).
+
+To scan a home for this:
+
+- Run Space Setup for every room before the first scan, and not again until the last: a room set up again gets new UUIDs.
+- Start the app in the room you are about to scan. The scan volume is 12.8 m across, centred where the app started.
+
+Nothing in this package reads `scene_rooms.json`, and packages without it load as before.
 
 ### Architecture
 
@@ -333,7 +419,7 @@ QuestRoomScan captures keyframes and a dense point cloud during scanning, upload
 
 ### On-Device Capture (automatic during scanning)
 
-- **KeyframeCollector**: Motion-gated JPEG frames + camera poses saved directly into the active scan package (`keyframes/images/*.jpg`, `keyframes/frames.jsonl`). Captures are triggered by camera movement — you get more keyframes by looking at the room from different angles. Each keyframe records the head turn speed at capture (`"av"`, deg/s); a pose covered only by fast-turn (smeared) keyframes is captured once more when the head holds still on it (`sharpRetakeDegPerSec`, default 15).
+- **KeyframeCollector**: Motion-gated JPEG frames + camera poses saved directly into the active scan package (`keyframes/images/*.jpg`, `keyframes/frames.jsonl`; [every key](#keyframesframesjsonl)). Captures are triggered by camera movement — you get more keyframes by looking at the room from different angles. Each keyframe records the head turn speed at capture (`"av"`, deg/s); a pose covered only by fast-turn (smeared) keyframes is captured once more when the head holds still on it (`sharpRetakeDegPerSec`, default 15).
 - **PointCloudExporter**: GPU mesh vertices exported as binary PLY (`points3d.ply`) via `AsyncGPUReadback`. Exported on demand — automatically before GS training upload, or manually via the debug menu's Tools view.
 
 ### Server Training (via [RoomScan-GaussianSplatServer](https://github.com/genesisinteractive/RoomScan-GaussianSplatServer))
@@ -652,6 +738,7 @@ For game integration where you want to minimize GPU overhead during scanning. Th
 |---------|-------|--------|
 | RoomScanner.meshExtractionHz | **8** | Live Surface Nets dump; 30 Hz was fill-rate expensive |
 | KeyframeCollector move / rotate / interval | **0.15 m / 10° / 0.25 s**, angular velocity **120°/s**; band gap **0.5 m**, standing yaw **8°**; hand-heavy frames kept | Atlas bake needs density and both close-up and standing views |
+| PassthroughCameraProvider.requestedResolution | **1280×960** | The refined atlas is coarser than these photos. 1728×1728 only for [offline use](#rebuilding-a-scan-offline); Apply leaves this one as it is |
 | TextureRefinement view score | Head-on × 0.8–2 m working distance; close-ups fill holes | Stops 20 cm grazes from beating standing head-on looks |
 | TextureRefinement.postBakeSimplificationRatio | **0.5** | Simplified before unwrap and bake; 1.0 disables |
 | RoomScanner.ConfineScanToContainingRoom | host opt-in | Single-room mesh; default **false**. Needs `RoomUnderstanding` |
@@ -746,6 +833,7 @@ Everything a game needs lives on one component. `[RequireComponent(typeof(RoomSc
 | `IsHeadsetInsideASceneRoom` | `bool` | Headset is inward of every outer wall of **any** loaded room (doorway faces included). Boot / Space Setup: any set-up room is enough. Floor-outline `IsPositionInRoom` is not enough. Always true in the editor |
 | `ConfineScanToContainingRoom` | `bool` | When true, TSDF stays in the MRUK room that contained the headset at scan start (outer walls / floor / ceiling expanded 50 cm outward, then hard-confined). Default **false**. Set before `StartScanAsync`. No-op without `RoomUnderstanding` |
 | `StampScreenPlanes` | `bool` | When true, `SCREEN` (TV) plane stamps are a dedicated voxel-AABB dispatch after Integrate. Default **true**. Set false before `StartScanAsync` to skip |
+| `PhotoResolution` | `Vector2Int` | Picture size asked of the passthrough camera, so the size of every keyframe photo. Default 1280×960; `PassthroughCameraProvider.FullSensorResolution` (1728×1728) for a scan that will be [rebuilt offline](#rebuilding-a-scan-offline). Set before `StartScanAsync`. Zero without a `PassthroughCameraProvider` |
 | `SetBodyExclusionAnchors(head, left, right)` | `void` | Optional. Pin head + wrist transforms for torso/hand/forearm capsules and mark them host-owned (scanner will not overwrite). For non-OVR rigs. Default is `OVRCameraRig` each integrate. Null wrists skip that side |
 | `BoundSceneRoomUuid` | `Guid` | Scene API UUID of the MRUK room the active package was scanned in (stored with the spatial-anchor UUID). Empty when no package is loaded. Rebound from the localized anchor pose if missing or stale |
 | `IsHeadsetInsideBoundSceneRoom` | `bool` | Headset is inside the active package's bound room — not some other captured space. False when no package is loaded. Always true in the editor |
