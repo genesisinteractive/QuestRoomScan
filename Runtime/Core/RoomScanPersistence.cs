@@ -61,6 +61,51 @@ namespace Genesis.RoomScan
         public float[] hqMatrixAtCreate;
     }
 
+    /// <summary>
+    /// <c>scene_rooms.json</c>: every room the Scene API had loaded when the package was saved, in the package's own
+    /// frame (the one of <c>scan.bin</c>, <c>keyframes/frames.jsonl</c> and <c>baseMatrixAtSave</c>). Each scan has its
+    /// own origin; a room that two packages both list has a pose in each, which is what puts them in one frame offline.
+    /// Nothing in this package reads it back, and packages without it load as before.
+    /// </summary>
+    [Serializable]
+    internal class SceneRoomsData
+    {
+        public int version = 1;
+        public List<SceneRoomEntry> rooms = new();
+    }
+
+    /// <summary>One captured room. Its reference pose is its floor anchor's.</summary>
+    [Serializable]
+    internal class SceneRoomEntry
+    {
+        /// <summary>Scene API UUID of the room; <c>sceneRoomUuid</c> in <c>anchor.json</c> names the scanned one.</summary>
+        public string roomUuid;
+        /// <summary>UUID of the floor anchor, empty (and the pose unset) when the room has none.</summary>
+        public string floorAnchorUuid = "";
+        public Vector3 position;
+        public Quaternion rotation = Quaternion.identity;
+        /// <summary>Corners of the floor, in order.</summary>
+        public List<Vector3> floorOutline = new();
+        /// <summary>Every anchor of the room with a plane or a volume, the floor included.</summary>
+        public List<SceneRoomAnchor> anchors = new();
+    }
+
+    /// <summary>One wall, opening, piece of furniture, floor or ceiling of a captured room.</summary>
+    [Serializable]
+    internal class SceneRoomAnchor
+    {
+        public string anchorUuid;
+        /// <summary>Scene API label names, as <see cref="SceneObject.mrukLabel"/>.</summary>
+        public string mrukLabel;
+        public Vector3 position;
+        public Quaternion rotation = Quaternion.identity;
+        /// <summary>Corners of its plane, in order; empty without one.</summary>
+        public List<Vector3> outline = new();
+        /// <summary>Centre of its volume, and its size along the anchor's own axes; zero without one.</summary>
+        public Vector3 boxCenter;
+        public Vector3 boxSize;
+    }
+
     // ─────────────────────────────────────────────────────────────
 
     /// <summary>
@@ -198,6 +243,11 @@ namespace Genesis.RoomScan
             File.WriteAllText(anchorJsonPath, JsonUtility.ToJson(data, true));
         }
 
+        internal static void WriteSceneRooms(string sceneRoomsPath, SceneRoomsData data)
+        {
+            File.WriteAllText(sceneRoomsPath, JsonUtility.ToJson(data, true));
+        }
+
         private static float[] MatrixToFloats(Matrix4x4 m)
         {
             return new[]
@@ -322,6 +372,10 @@ namespace Genesis.RoomScan
                     }
                 }
 
+                // Where every captured room is in this frame, read at the same moment as the anchor's pose.
+                var sceneRooms = new SceneRoomsData();
+                if (roomAnchor != null) roomAnchor.CopySceneRooms(sceneRooms.rooms);
+
                 // Write scan.bin (same v1 format for backward compat)
                 string scanBinPath = Path.Combine(pkgDir, "scan.bin");
                 await Task.Run(() => WriteBinary(scanBinPath, s, vi.VoxelSize,
@@ -338,6 +392,9 @@ namespace Genesis.RoomScan
                 var anchorData = _activeAnchorData;
                 string anchorJsonPath = Path.Combine(pkgDir, "anchor.json");
                 await Task.Run(() => WriteAnchorData(anchorJsonPath, anchorData));
+
+                if (sceneRooms.rooms.Count > 0)
+                    await Task.Run(() => WriteSceneRooms(Path.Combine(pkgDir, "scene_rooms.json"), sceneRooms));
 
                 // Save triplanar
                 if (tc != null && triRes > 0)
@@ -377,7 +434,8 @@ namespace Genesis.RoomScan
 
                 float sizeMB = new FileInfo(scanBinPath).Length / (1024f * 1024f);
                 Logger.Info($"Package saved: {pkgId} ({sizeMB:F1}MB), " +
-                          $"triplanar={triRes > 0}, keyframes={hasKf}, anchor={anchorUuidStr}");
+                          $"triplanar={triRes > 0}, keyframes={hasKf}, anchor={anchorUuidStr}, " +
+                          $"sceneRooms={sceneRooms.rooms.Count}");
                 SaveCompleted?.Invoke();
                 return true;
             }

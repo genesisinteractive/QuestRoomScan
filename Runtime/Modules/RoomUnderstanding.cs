@@ -1207,6 +1207,76 @@ namespace Genesis.RoomScan
                 }
             }
 
+            // ── Every room, for the saved package ───────────────────────
+
+            /// <summary>
+            /// Every loaded room with its floor and anchors, in world space. Poses and corners come from the anchors'
+            /// own transforms: MRUK leaves a room's GameObject at the origin unless the room itself has a pose, and
+            /// <c>GetRoomOutline</c> keeps its first answer for as long as that object does not move.
+            /// </summary>
+            internal static void CopySceneRooms(IList<MRUKRoom> rooms, List<SceneRoomEntry> dst)
+            {
+                dst.Clear();
+                if (rooms == null) return;
+                for (int i = 0; i < rooms.Count; i++)
+                {
+                    var room = rooms[i];
+                    if (room == null || room.Anchors == null) continue;
+
+                    var entry = new SceneRoomEntry { roomUuid = RoomUuid(room).ToString() };
+                    if (room.FloorAnchors != null && room.FloorAnchors.Count > 0 && room.FloorAnchors[0] != null)
+                    {
+                        var floor = room.FloorAnchors[0];
+                        entry.floorAnchorUuid = floor.Anchor.Uuid.ToString();
+                        entry.position = floor.transform.position;
+                        entry.rotation = floor.transform.rotation;
+                        AppendPlaneCorners(floor, entry.floorOutline);
+                    }
+                    for (int a = 0; a < room.Anchors.Count; a++)
+                        AppendSceneRoomAnchor(room.Anchors[a], entry.anchors);
+                    dst.Add(entry);
+                }
+            }
+
+            static void AppendSceneRoomAnchor(MRUKAnchor a, List<SceneRoomAnchor> dst)
+            {
+                // The room's raw mesh is an anchor too, with neither a plane nor a volume.
+                if (a == null || (!a.PlaneRect.HasValue && !a.VolumeBounds.HasValue)) return;
+                var entry = new SceneRoomAnchor
+                {
+                    anchorUuid = a.Anchor.Uuid.ToString(),
+                    mrukLabel = a.Label.ToString(),
+                    position = a.transform.position,
+                    rotation = a.transform.rotation
+                };
+                AppendPlaneCorners(a, entry.outline);
+                if (a.VolumeBounds.HasValue)
+                {
+                    entry.boxCenter = a.transform.TransformPoint(a.VolumeBounds.Value.center);
+                    entry.boxSize = a.VolumeBounds.Value.size;
+                }
+                dst.Add(entry);
+            }
+
+            /// <summary>Corners of an anchor's plane in world space: its boundary, or its rect without one.</summary>
+            static void AppendPlaneCorners(MRUKAnchor a, List<Vector3> dst)
+            {
+                if (!a.PlaneRect.HasValue) return;
+                var t = a.transform;
+                var boundary = a.PlaneBoundary2D;
+                if (boundary != null && boundary.Count >= 3)
+                {
+                    for (int i = 0; i < boundary.Count; i++)
+                        dst.Add(t.TransformPoint(new Vector3(boundary[i].x, boundary[i].y, 0f)));
+                    return;
+                }
+                var r = a.PlaneRect.Value;
+                dst.Add(t.TransformPoint(new Vector3(r.xMin, r.yMin, 0f)));
+                dst.Add(t.TransformPoint(new Vector3(r.xMin, r.yMax, 0f)));
+                dst.Add(t.TransformPoint(new Vector3(r.xMax, r.yMax, 0f)));
+                dst.Add(t.TransformPoint(new Vector3(r.xMax, r.yMin, 0f)));
+            }
+
             // ── Shell cells for the coverage march ──────────────────────
 
             /// <summary>Shell cells target ~14k so a 16k cap leaves headroom.</summary>

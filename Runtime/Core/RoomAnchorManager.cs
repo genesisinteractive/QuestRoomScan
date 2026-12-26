@@ -200,6 +200,14 @@ namespace Genesis.RoomScan
             return n;
         }
 
+        /// <summary>
+        /// Every room the Scene API has loaded, with its floor outline and anchors, in world space: what
+        /// <see cref="RoomScanPersistence"/> writes as <c>scene_rooms.json</c>. Clears <paramref name="dest"/>; empty
+        /// before discovery has finished and without a scene model. Main thread only.
+        /// </summary>
+        internal void CopySceneRooms(List<SceneRoomEntry> dest)
+            => RoomUnderstanding.Query.CopySceneRooms(_mruk != null ? _mruk.Rooms : null, dest);
+
         void BindFloorFromRooms()
         {
             if (_mruk == null || _mruk.Rooms == null || _mruk.Rooms.Count == 0)
