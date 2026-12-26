@@ -53,4 +53,25 @@ namespace Genesis.RoomScan
         /// origin; only differences are used.</summary>
         double FrameTimeSeconds { get; }
     }
+
+    /// <summary>
+    /// Optional companion to <see cref="ICameraProvider"/>: how the camera exposed a frame. Auto-exposure follows what
+    /// the camera sees, so the photos of one scan differ in brightness; with the exposure recorded beside each one
+    /// (<c>"exp"</c> and <c>"iso"</c> in <c>frames.jsonl</c>) they can be brought to one scale afterwards.
+    /// </summary>
+    public interface ICameraFrameExposure
+    {
+        /// <summary>Names <see cref="ICameraProvider.CurrentFrame"/> for a later <see cref="TryGetExposure"/>.</summary>
+        long FrameId { get; }
+
+        /// <summary>
+        /// The exposure of a recent frame. A camera can report it a frame or two after the picture, so ask when the
+        /// pixels have been read back, not when the frame arrives.
+        /// </summary>
+        /// <param name="frameId">The frame's <see cref="FrameId"/>.</param>
+        /// <param name="exposureSeconds">Exposure time in seconds, 0 when the camera did not report it.</param>
+        /// <param name="iso">Sensor sensitivity (ISO, 100 is unity gain), 0 when the camera did not report it.</param>
+        /// <returns>False when nothing is known about that frame.</returns>
+        bool TryGetExposure(long frameId, out float exposureSeconds, out int iso);
+    }
 }

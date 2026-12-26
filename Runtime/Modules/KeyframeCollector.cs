@@ -192,19 +192,31 @@ namespace Genesis.RoomScan
             _lastCaptureTime = Time.time;
 
             float timestamp = Time.realtimeSinceStartup;
+            long frameId = provider is ICameraFrameExposure exposed ? exposed.FrameId : 0L;
 
             if (frame is RenderTexture rt)
             {
                 _pendingWrites++;
                 AsyncGPUReadback.Request(rt, 0, TextureFormat.RGBA32, req =>
                     OnReadbackComplete(req, id, timestamp, pos, rot,
-                        focalLen, principalPt, sensorRes, currentRes, caps, sceneZ, angVel));
+                        focalLen, principalPt, sensorRes, currentRes, caps, sceneZ, angVel, frameId));
             }
             else if (frame is Texture2D tex2d)
             {
+                var (exposure, iso) = ExposureOf(frameId);
                 SaveKeyframeData(tex2d.EncodeToJPG(jpegQuality), id, timestamp,
-                    pos, rot, focalLen, principalPt, sensorRes, currentRes, caps, sceneZ, angVel);
+                    pos, rot, focalLen, principalPt, sensorRes, currentRes, caps, sceneZ, angVel, exposure, iso);
             }
+        }
+
+        /// <summary>Main thread. How the camera exposed a frame (seconds, ISO); 0 for what it did not report.</summary>
+        private (float exposure, int iso) ExposureOf(long frameId)
+        {
+            float exposure = 0f;
+            int iso = 0;
+            if (_scanner != null && _scanner.ActiveCameraProvider is ICameraFrameExposure camera)
+                camera.TryGetExposure(frameId, out exposure, out iso);
+            return (exposure, iso);
         }
 
         /// <summary>
@@ -348,7 +360,7 @@ namespace Genesis.RoomScan
 
         private void OnReadbackComplete(AsyncGPUReadbackRequest req, int id, float timestamp,
             Vector3 pos, Quaternion rot, Vector2 focalLen, Vector2 principalPt,
-            Vector2 sensorRes, Vector2 currentRes, string caps, float sceneZ, float angVel)
+            Vector2 sensorRes, Vector2 currentRes, string caps, float sceneZ, float angVel, long frameId)
         {
             _pendingWrites--;
             if (req.hasError)
@@ -381,6 +393,8 @@ namespace Genesis.RoomScan
                 }
                 int w = req.width, h = req.height;
                 int quality = jpegQuality;
+                // Asked now and not at the capture: the camera reports it a frame or two after the picture.
+                var (exposure, iso) = ExposureOf(frameId);
 
                 SaveKeyframeData(() =>
                     {
@@ -390,7 +404,8 @@ namespace Genesis.RoomScan
                         ReturnPixels(pixels);
                         return jpg;
                     },
-                    id, timestamp, pos, rot, focalLen, principalPt, sensorRes, currentRes, caps, sceneZ, angVel);
+                    id, timestamp, pos, rot, focalLen, principalPt, sensorRes, currentRes, caps, sceneZ, angVel,
+                    exposure, iso);
             }
             catch (Exception e)
             {
@@ -433,12 +448,15 @@ namespace Genesis.RoomScan
 
         private void SaveKeyframeData(byte[] jpgBytes, int id, float timestamp,
             Vector3 pos, Quaternion rot, Vector2 focalLen, Vector2 principalPt,
-            Vector2 sensorRes, Vector2 currentRes, string caps = null, float sceneZ = 0f, float angVel = -1f)
-            => SaveKeyframeData(() => jpgBytes, id, timestamp, pos, rot, focalLen, principalPt, sensorRes, currentRes, caps, sceneZ, angVel);
+            Vector2 sensorRes, Vector2 currentRes, string caps = null, float sceneZ = 0f, float angVel = -1f,
+            float exposure = 0f, int iso = 0)
+            => SaveKeyframeData(() => jpgBytes, id, timestamp, pos, rot, focalLen, principalPt, sensorRes, currentRes,
+                caps, sceneZ, angVel, exposure, iso);
 
         private void SaveKeyframeData(Func<byte[]> encode, int id, float timestamp,
             Vector3 pos, Quaternion rot, Vector2 focalLen, Vector2 principalPt,
-            Vector2 sensorRes, Vector2 currentRes, string caps = null, float sceneZ = 0f, float angVel = -1f)
+            Vector2 sensorRes, Vector2 currentRes, string caps = null, float sceneZ = 0f, float angVel = -1f,
+            float exposure = 0f, int iso = 0)
         {
             Task.Run(() =>
             {
@@ -487,6 +505,11 @@ namespace Genesis.RoomScan
                     // Head turn speed at capture (deg/s): the bake weighs smeared frames down.
                     if (angVel >= 0f)
                         sb.Append(",\"av\":").Append(angVel.ToString("F1", ci));
+                    // How the camera exposed this photo, when it says: seconds and ISO.
+                    if (exposure > 0f)
+                        sb.Append(",\"exp\":").Append(exposure.ToString("F6", ci));
+                    if (iso > 0)
+                        sb.Append(",\"iso\":").Append(iso);
                     // Hand / forearm capsules at capture: "x y z x y z r;..." (no
                     // commas — the manifest reader splits lines on them).
                     if (!string.IsNullOrEmpty(caps))
@@ -500,7 +523,9 @@ namespace Genesis.RoomScan
                     if (profileCapture) RecordWorker(encodeMs, writeMs);
 
                     if (id < 5 || id % 50 == 0)
-                        Logger.Info($"KeyframeCollector: saved frame {id} ({jpgBytes.Length / 1024}KB, {(int)currentRes.x}x{(int)currentRes.y})");
+                        Logger.Info($"KeyframeCollector: saved frame {id} ({jpgBytes.Length / 1024}KB, " +
+                                    $"{(int)currentRes.x}x{(int)currentRes.y}" +
+                                    $"{(exposure > 0f || iso > 0 ? $", {exposure * 1000f:F1} ms ISO {iso}" : "")})");
                 }
                 catch (Exception e)
                 {

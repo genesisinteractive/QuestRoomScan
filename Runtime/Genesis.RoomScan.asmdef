@@ -27,6 +27,11 @@
       "name": "com.unity.ai.inference",
       "expression": "",
       "define": "HAS_AI_INFERENCE"
+    },
+    {
+      "name": "com.meta.xr.mrutilitykit",
+      "expression": "209.0.0",
+      "define": "HAS_PCA_FRAME_METADATA"
     }
   ],
   "noEngineReferences": false

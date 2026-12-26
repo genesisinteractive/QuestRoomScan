@@ -28,7 +28,7 @@ namespace Genesis.RoomScan
     /// of starting capture.
     /// </summary>
     [DefaultExecutionOrder(-50)]
-    public class PassthroughCameraProvider : MonoBehaviour, ICameraProvider, ICameraFrameTiming
+    public class PassthroughCameraProvider : MonoBehaviour, ICameraProvider, ICameraFrameTiming, ICameraFrameExposure
     {
         /// <summary>The Horizon OS permission required by PCA on Quest 3+.</summary>
         public const string CameraPermissionId = AndroidRuntimePermission.Camera;
@@ -97,6 +97,29 @@ namespace Genesis.RoomScan
             _pca != null && _pca.IsPlaying
                 ? (_pca.Timestamp - DateTime.UnixEpoch).TotalSeconds
                 : Time.realtimeSinceStartupAsDouble;
+
+        /// <inheritdoc />
+        public long FrameId => _pca != null && _pca.IsPlaying ? _pca.Timestamp.Ticks : 0L;
+
+        /// <summary>
+        /// The exposure of a recent passthrough frame. Meta's MR Utility Kit reports it from version 209.0.0 on; with
+        /// an older one installed this is always false.
+        /// </summary>
+        public bool TryGetExposure(long frameId, out float exposureSeconds, out int iso)
+        {
+            exposureSeconds = 0f;
+            iso = 0;
+#if HAS_PCA_FRAME_METADATA
+            if (frameId == 0L || _pca == null || !_pca.IsPlaying) return false;
+            var metadata = _pca.GetFrameMetadata(new DateTime(frameId, DateTimeKind.Utc));
+            if (metadata.HasValue)
+            {
+                exposureSeconds = (float)metadata.Value.ExposureDuration.TotalSeconds;
+                iso = metadata.Value.SensorSensitivity;
+            }
+#endif
+            return exposureSeconds > 0f || iso > 0;
+        }
 
         /// <inheritdoc />
         public Vector2 FocalLength =>
